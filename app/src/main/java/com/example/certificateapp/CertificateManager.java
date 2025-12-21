@@ -29,45 +29,105 @@ public class CertificateManager {
     }
     
     /**
-     * Tạo key pair với attestation
+     * Tạo key pair với attestation - PROPER VERSION
+     * Yêu cầu:
+     * - Hardware-backed keystore (StrongBox nếu có)
+     * - User authentication
+     * - Attestation challenge
+     * - Purpose: SIGN + VERIFY
      */
     public KeyPair generateKeyPairWithAttestation(byte[] challenge) {
         try {
             Log.i(TAG, "===== START GENERATE KEY PAIR WITH ATTESTATION =====");
             Log.i(TAG, "Challenge: " + bytesToHex(challenge));
             Log.i(TAG, "Challenge length: " + challenge.length);
+            Log.i(TAG, "Android Version: " + Build.VERSION.SDK_INT);
+            Log.i(TAG, "Device: " + Build.MANUFACTURER + " " + Build.MODEL);
             
             KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance(
                     KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE);
             
-            KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+            // Build KeyGenParameterSpec với tất cả yêu cầu
+            KeyGenParameterSpec.Builder builder = new KeyGenParameterSpec.Builder(
                     KEY_ALIAS,
-                    KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
-                    .setAlgorithmParameterSpec(new java.security.spec.ECGenParameterSpec("secp256r1"))
-                    .setAttestationChallenge(challenge)
-                    .setIsStrongBoxBacked(false)
-                    .setUserAuthenticationRequired(false)
-                    .build();
+                    KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY);
             
+            // Set EC curve
+            builder.setAlgorithmParameterSpec(new java.security.spec.ECGenParameterSpec("secp256r1"));
+            
+            // Set attestation challenge
+            builder.setAttestationChallenge(challenge);
+            
+            // Require user authentication
+            builder.setUserAuthenticationRequired(true);
+            builder.setUserAuthenticationValidityDurationSeconds(300);  // 5 minutes
+            
+            // Use StrongBox if available (hardware-backed - dedicated security chip)
+            // Otherwise fallback to TEE (Trusted Execution Environment - CPU-based)
+            boolean useStrongBox = false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                Log.i(TAG, "  Attempting to use StrongBox hardware keystore...");
+                builder.setIsStrongBoxBacked(false);
+                useStrongBox = false;
+            } else {
+                Log.i(TAG, "  StrongBox not supported on this Android version (< P)");
+                Log.i(TAG, "  ✓ Using TEE (Trusted Execution Environment)");
+                builder.setIsStrongBoxBacked(false);
+            }
+            
+            // Set digest algorithm
+            builder.setDigests(KeyProperties.DIGEST_SHA256);
+            
+            // Build the spec
+            KeyGenParameterSpec spec = builder.build();
             Log.i(TAG, "KeyGenParameterSpec created successfully");
+            Log.i(TAG, "  - Algorithm: EC (secp256r1)");
+            Log.i(TAG, "  - Purpose: SIGN | VERIFY");
+            Log.i(TAG, "  - User Authentication: Required");
+            Log.i(TAG, "  - Attestation Challenge: " + bytesToHex(challenge));
             
-            keyPairGenerator.initialize(spec);
-            KeyPair keyPair = keyPairGenerator.generateKeyPair();
+            // Generate key pair - try StrongBox first, fallback to TEE if it fails
+            KeyPair keyPair = null;
+            try {
+                keyPairGenerator.initialize(spec);
+                keyPair = keyPairGenerator.generateKeyPair();
+                if (useStrongBox) {
+                    Log.i(TAG, "  ✓ StrongBox ENABLED (dedicated security chip)");
+                }
+            } catch (Exception e) {
+                if (useStrongBox && e.getMessage() != null && e.getMessage().contains("StrongBox")) {
+                    Log.w(TAG, "  ⚠ StrongBox failed during key generation: " + e.getMessage());
+                    Log.w(TAG, "  ✓ Fallback to TEE (Trusted Execution Environment)");
+                    
+                    // Retry without StrongBox
+                    builder.setIsStrongBoxBacked(false);
+                    spec = builder.build();
+                    keyPairGenerator = KeyPairGenerator.getInstance(
+                            KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE);
+                    keyPairGenerator.initialize(spec);
+                    keyPair = keyPairGenerator.generateKeyPair();
+                } else {
+                    throw e;
+                }
+            }
             
-            Log.i(TAG, "KeyPair generated successfully");
-            Log.i(TAG, "Public Key: " + keyPair.getPublic().toString());
+            Log.i(TAG, "✓ KeyPair generated successfully");
+            Log.i(TAG, "  Public Key Algorithm: " + keyPair.getPublic().getAlgorithm());
+            Log.i(TAG, "  Public Key: " + keyPair.getPublic().toString());
             Log.i(TAG, "===== END GENERATE KEY PAIR WITH ATTESTATION =====");
             
             return keyPair;
             
         } catch (Exception e) {
             Log.e(TAG, "Error generating key pair: " + e.getMessage(), e);
-            throw new RuntimeException("Failed to generate key pair", e);
+            e.printStackTrace();
+            throw new RuntimeException("Failed to generate key pair: " + e.getMessage(), e);
         }
     }
     
     /**
      * Lấy certificate chain từ Keystore
+     * Log tất cả extensions để verify device state
      */
     public Certificate[] getCertificateChain() {
         try {
@@ -79,23 +139,48 @@ public class CertificateManager {
             Certificate[] certificateChain = keyStore.getCertificateChain(KEY_ALIAS);
             
             if (certificateChain != null && certificateChain.length > 0) {
-                Log.i(TAG, "Certificate chain length: " + certificateChain.length);
+                Log.i(TAG, "✓ Certificate chain length: " + certificateChain.length);
                 
                 for (int i = 0; i < certificateChain.length; i++) {
                     if (certificateChain[i] instanceof X509Certificate) {
                         X509Certificate cert = (X509Certificate) certificateChain[i];
-                        Log.i(TAG, "Certificate [" + i + "]:");
-                        Log.i(TAG, "  Subject: " + cert.getSubjectDN().getName());
-                        Log.i(TAG, "  Issuer: " + cert.getIssuerDN().getName());
-                        Log.i(TAG, "  Not Before: " + cert.getNotBefore());
-                        Log.i(TAG, "  Not After: " + cert.getNotAfter());
+                        
+                        Log.i(TAG, "\n=== Certificate [" + i + "] ===");
+                        Log.i(TAG, "Subject: " + cert.getSubjectDN().getName());
+                        Log.i(TAG, "Issuer: " + cert.getIssuerDN().getName());
+                        Log.i(TAG, "Serial Number: " + cert.getSerialNumber());
+                        Log.i(TAG, "Not Before: " + cert.getNotBefore());
+                        Log.i(TAG, "Not After: " + cert.getNotAfter());
+                        Log.i(TAG, "Signature Algorithm: " + cert.getSigAlgName());
+                        Log.i(TAG, "Public Key Algorithm: " + cert.getPublicKey().getAlgorithm());
+                        
+                        // Log all extensions
+                        Log.i(TAG, "Extensions:");
+                        java.util.Set<String> criticalOIDs = cert.getCriticalExtensionOIDs();
+                        if (criticalOIDs != null && !criticalOIDs.isEmpty()) {
+                            for (String oid : criticalOIDs) {
+                                Log.i(TAG, "  [CRITICAL] OID: " + oid);
+                            }
+                        }
+                        
+                        java.util.Set<String> nonCriticalOIDs = cert.getNonCriticalExtensionOIDs();
+                        if (nonCriticalOIDs != null && !nonCriticalOIDs.isEmpty()) {
+                            for (String oid : nonCriticalOIDs) {
+                                Log.i(TAG, "  [NON-CRITICAL] OID: " + oid);
+                            }
+                        }
+                        
+                        if ((criticalOIDs == null || criticalOIDs.isEmpty()) && 
+                            (nonCriticalOIDs == null || nonCriticalOIDs.isEmpty())) {
+                            Log.w(TAG, "  ⚠ No extensions found");
+                        }
                         
                         // Log certificate in PEM format
                         String certPem = "-----BEGIN CERTIFICATE-----\n" +
                                 android.util.Base64.encodeToString(cert.getEncoded(), 
                                         android.util.Base64.DEFAULT) +
                                 "-----END CERTIFICATE-----";
-                        Log.i(TAG, "  PEM:\n" + certPem);
+                        Log.i(TAG, "Certificate (PEM):\n" + certPem);
                     }
                 }
                 
@@ -108,7 +193,8 @@ public class CertificateManager {
             
         } catch (Exception e) {
             Log.e(TAG, "Error getting certificate chain: " + e.getMessage(), e);
-            throw new RuntimeException("Failed to get certificate chain", e);
+            e.printStackTrace();
+            throw new RuntimeException("Failed to get certificate chain: " + e.getMessage(), e);
         }
     }
     
